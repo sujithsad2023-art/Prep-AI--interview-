@@ -1,0 +1,5 @@
+# Full local voice stack requirements (for running 100% locally with Ollama + Whisper + Piper)
+-r requirements.txt
+pytest>=8.3.0,<10.0.0
+faster-whisper>=1.2.0,<2.0.0
+piper-tts>=1.5.0,<2.0.0

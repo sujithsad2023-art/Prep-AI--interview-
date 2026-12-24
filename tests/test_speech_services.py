@@ -59,3 +59,60 @@ def test_stt_status_does_not_crash_without_package() -> None:
     if not status.available:
         with pytest.raises(RuntimeError, match="not installed"):
             stt.transcribe(b"0" * 500)
+
+
+def test_stt_reports_cpu_when_cuda_runtime_library_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+
+    fake_ct2 = types.SimpleNamespace(get_cuda_device_count=lambda: 1)
+    monkeypatch.setitem(__import__("sys").modules, "ctranslate2", fake_ct2)
+    monkeypatch.setattr(FasterWhisperSTT, "is_installed", staticmethod(lambda: True))
+    monkeypatch.setattr(
+        FasterWhisperSTT,
+        "_probe_cuda_runtime",
+        staticmethod(lambda: (False, "missing cublas64_12.dll")),
+    )
+
+    stt = FasterWhisperSTT(model_size="small.en")
+    assert stt._detect_device() == ("cpu", "int8")
+    status = stt.check_status()
+    assert status.available is True
+    assert status.device == "cpu"
+    assert "CPU, int8" in status.detail
+    assert "missing cublas64_12.dll" in status.detail
+
+
+def test_stt_reports_cuda_only_when_gpu_and_runtime_ready(monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+
+    fake_ct2 = types.SimpleNamespace(get_cuda_device_count=lambda: 1)
+    monkeypatch.setitem(__import__("sys").modules, "ctranslate2", fake_ct2)
+    monkeypatch.setattr(FasterWhisperSTT, "is_installed", staticmethod(lambda: True))
+    monkeypatch.setattr(FasterWhisperSTT, "_probe_cuda_runtime", staticmethod(lambda: (True, "")))
+
+    stt = FasterWhisperSTT(model_size="small.en")
+    assert stt._detect_device() == ("cuda", "int8_float16")
+    status = stt.check_status()
+    assert status.device == "cuda"
+    assert "CUDA, int8_float16" in status.detail
+
+
+def test_stt_status_reflects_loaded_cpu_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(FasterWhisperSTT, "is_installed", staticmethod(lambda: True))
+    monkeypatch.setattr(
+        FasterWhisperSTT,
+        "_detect_device_with_reason",
+        classmethod(lambda cls: ("cuda", "int8_float16", None)),
+    )
+
+    stt = FasterWhisperSTT(model_size="small.en")
+    stt._model = object()
+    stt._loaded_key = ("small.en", "cpu")
+    stt._loaded_compute_type = "int8"
+    stt._fallback_reason = "CUDA runtime error during transcription; using CPU fallback"
+
+    status = stt.check_status()
+    assert status.device == "cpu"
+    assert "CPU, int8" in status.detail
+    assert "CPU fallback" in status.detail
+

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ctypes
 import importlib.util
 import io
+import sys
 import tempfile
 import wave
 from pathlib import Path
@@ -26,22 +28,56 @@ class FasterWhisperSTT(STTProvider):
         self.model_size = model_size or cfg.stt_model_size
         self._model: Any = None
         self._loaded_key: tuple[str, str] | None = None
+        self._loaded_compute_type: str | None = None
+        self._fallback_reason: str | None = None
 
     @staticmethod
     def is_installed() -> bool:
         return importlib.util.find_spec("faster_whisper") is not None
 
     @staticmethod
-    def _detect_device() -> tuple[str, str]:
-        """Prefer CUDA int8_float16 when available (ideal for RTX 3050 6GB), else CPU int8."""
+    def _probe_cuda_runtime() -> tuple[bool, str]:
+        """Verify that required CUDA 12 cuBLAS runtime libraries are actually loadable."""
+        if sys.platform == "win32":
+            required_libs = ("cublas64_12.dll", "cublasLt64_12.dll")
+            loader = ctypes.WinDLL
+        elif sys.platform.startswith("linux"):
+            required_libs = ("libcublas.so.12",)
+            loader = ctypes.CDLL
+        else:
+            return False, "CUDA runtime is not supported on this platform"
+
+        for lib_name in required_libs:
+            try:
+                loader(lib_name)
+            except OSError:
+                return False, f"missing {lib_name}"
+        return True, ""
+
+    @classmethod
+    def _detect_device_with_reason(cls) -> tuple[str, str, str | None]:
+        """Prefer CUDA int8_float16 only when both a CUDA GPU and runtime libs are loadable."""
         try:
             import ctranslate2  # type: ignore[import-not-found]
 
             if ctranslate2.get_cuda_device_count() > 0:
-                return "cuda", "int8_float16"
+                runtime_ok, reason = cls._probe_cuda_runtime()
+                if runtime_ok:
+                    return "cuda", "int8_float16", None
+                return (
+                    "cpu",
+                    "int8",
+                    f"CUDA GPU detected, but runtime library unavailable ({reason}); using CPU fallback",
+                )
         except Exception:
             pass
-        return "cpu", "int8"
+        return "cpu", "int8", None
+
+    @classmethod
+    def _detect_device(cls) -> tuple[str, str]:
+        """Return the effective (device, compute_type) execution backend."""
+        device, compute_type, _ = cls._detect_device_with_reason()
+        return device, compute_type
 
     def check_status(self) -> SpeechEngineStatus:
         if not self.is_installed():
@@ -55,16 +91,33 @@ class FasterWhisperSTT(STTProvider):
                     "`pip install faster-whisper`. Text fallback remains available."
                 ),
             )
-        device, compute_type = self._detect_device()
+        if self._model is not None and self._loaded_key is not None and self._loaded_key[0] == self.model_size:
+            device = self._loaded_key[1]
+            compute_type = self._loaded_compute_type or ("int8_float16" if device == "cuda" else "int8")
+            reason = self._fallback_reason
+        else:
+            device, compute_type, reason = self._detect_device_with_reason()
+
+        if reason:
+            detail = f"Model '{self.model_size}' ready ({device.upper()}, {compute_type} — {reason})."
+        else:
+            detail = f"Model '{self.model_size}' ready ({device.upper()}, {compute_type})."
         return SpeechEngineStatus(
             available=True,
             engine="faster-whisper",
-            detail=f"Model '{self.model_size}' ready ({device.upper()}, {compute_type}).",
+            detail=detail,
             device=device,
         )
 
     def _get_model(self) -> Any:
-        device, compute_type = self._detect_device()
+        if (
+            self._model is not None
+            and self._loaded_key == (self.model_size, "cpu")
+            and self._fallback_reason is not None
+        ):
+            return self._model
+
+        device, compute_type, reason = self._detect_device_with_reason()
         key = (self.model_size, device)
         if self._model is not None and self._loaded_key == key:
             return self._model
@@ -74,10 +127,14 @@ class FasterWhisperSTT(STTProvider):
         try:
             self._model = WhisperModel(self.model_size, device=device, compute_type=compute_type)
             self._loaded_key = key
-        except Exception:
-            # Safe fallback to CPU if CUDA libraries (cuBLAS/cuDNN) are missing on Windows
+            self._loaded_compute_type = compute_type
+            self._fallback_reason = reason
+        except Exception as exc:
+            # Safe fallback to CPU if CUDA libraries (cuBLAS/cuDNN) fail to load at init time
             self._model = WhisperModel(self.model_size, device="cpu", compute_type="int8")
             self._loaded_key = (self.model_size, "cpu")
+            self._loaded_compute_type = "int8"
+            self._fallback_reason = f"CUDA initialization failed ({type(exc).__name__}); using CPU fallback"
         return self._model
 
     @staticmethod
@@ -190,6 +247,8 @@ class FasterWhisperSTT(STTProvider):
 
                 self._model = WhisperModel(self.model_size, device="cpu", compute_type="int8")
                 self._loaded_key = (self.model_size, "cpu")
+                self._loaded_compute_type = "int8"
+                self._fallback_reason = "CUDA runtime error during transcription; using CPU fallback"
                 texts, logprobs, info = _run_transcribe(self._model)
             else:
                 raise
